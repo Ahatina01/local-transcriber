@@ -1,5 +1,4 @@
 """Offline speech recognition and local summarization. No cloud clients."""
-import gc
 import ipaddress
 import json
 import os
@@ -9,10 +8,11 @@ import sys
 import uuid
 import urllib.request
 from datetime import datetime
+from settings import application_directory, whisper_directory
 
-ROOT = Path(__file__).resolve().parent
-MODEL = ROOT / 'models' / 'whisper-large-v3'
-OLLAMA = 'http://127.0.0.1:11435'
+ROOT = application_directory()
+MODEL = whisper_directory(ROOT)
+OLLAMA = 'http://127.0.0.1:11436'
 LLM = 'qwen3:4b-instruct'
 SCHEMA = {'type': 'object', 'properties': {
     'summary': {'type': 'string'},
@@ -59,6 +59,25 @@ def split_text(text, limit=6000):
 class SummaryLimitError(RuntimeError):
     pass
 
+def ollama_json(path, body=None):
+    request = urllib.request.Request(OLLAMA + path,
+        data=json.dumps(body).encode() if body is not None else None,
+        headers={'Content-Type': 'application/json'})
+    with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=15) as response:
+        return json.load(response)
+
+def local_models():
+    result = []
+    for model in ollama_json('/api/tags').get('models', []):
+        if model.get('size', 0) <= 0 or model['name'].endswith(':cloud'):
+            continue
+        details = ollama_json('/api/show', {'model':model['name']})
+        if details.get('remote_model') or details.get('remote_host'):
+            continue
+        if 'completion' not in details.get('capabilities', []):
+            continue
+        result.append({'name':model['name'], 'size':model['size']})
+    return result
 
 def ollama_call(text, system):
     body = {'model': LLM, 'stream': False, 'think': False, 'keep_alive': 0, 'format': SCHEMA,
@@ -84,8 +103,13 @@ SYSTEM += ''' Ответ верни только JSON по схеме: summary �
 
 def render_notes(raw, source):
     data = json.loads(raw)
+    normalized = ' '.join(source.split()).casefold()
     def present(value):
-        return isinstance(value, str) and bool(value.strip()) and ' '.join(value.split()).casefold() in ' '.join(source.split()).casefold()
+        if not isinstance(value, str) or not value.strip():
+            return False
+        quote = ' '.join(value.split()).casefold()
+        # A substring is not evidence if it cuts a word or number (12 vs 120).
+        return re.search(r'(?<!\w)' + re.escape(quote) + r'(?!\w)', normalized) is not None
     points = [s for s in data.get('points', []) if present(s)]
     tasks = []
     for task in data.get('tasks', []):
@@ -114,56 +138,6 @@ def summarize(text, progress=lambda message: None):
         return 'Речь не обнаружена. Содержание и задачи не сформированы.'
     from summary_pipeline import summarize as run_pipeline
     return run_pipeline(text, progress, ROOT / 'results' / '.summary-cache')
-
-
-def decode_audio(path):
-    import av
-    try:
-        return _decode_audio(path)
-    except (av.error.FFmpegError, IndexError) as error:
-        raise ValueError('Не удалось прочитать аудио: файл повреждён, не содержит звука или имеет неподдерживаемый формат.') from error
-
-
-def _decode_audio(path):
-    import av
-    import numpy as np
-    import io
-    resampler = av.AudioResampler(format='s16', layout='mono', rate=16000)
-    raw = io.BytesIO()
-    # Local file object prevents FFmpeg treating a supplied name as a network URL.
-    with open(path, 'rb') as source, av.open(source, mode='r', options={
-            'protocol_whitelist': 'file,pipe',
-            'format_whitelist': 'ogg,mp3,wav,mov,flac,matroska,webm,avi'}) as container:
-        for frame in container.decode(audio=0):
-            frame.pts = None
-            for converted in resampler.resample(frame):
-                raw.write(converted.to_ndarray().tobytes())
-        for converted in resampler.resample(None):
-            raw.write(converted.to_ndarray().tobytes())
-    return np.frombuffer(raw.getbuffer(), dtype=np.int16).astype(np.float32) / 32768.0
-
-
-def transcribe(path, progress=lambda message: None):
-    from faster_whisper import WhisperModel
-    if not (MODEL / 'model.bin').is_file():
-        raise RuntimeError('Отсутствует локальная модель Whisper. Автоматическая загрузка отключена.')
-    progress('Загружаю речевую модель…')
-    model = WhisperModel(str(MODEL), device='cpu', compute_type='int8',
-                         cpu_threads=4, num_workers=1, local_files_only=True)
-    try:
-        audio = decode_audio(path)
-        if len(audio) == 0:
-            return ''
-        segments, info = model.transcribe(audio, language='ru', beam_size=5,
-                                         vad_filter=True, condition_on_previous_text=False)
-        lines = []
-        for s in segments:
-            lines.append(s.text.strip())
-            progress(f'Распознано {min(s.end, info.duration):.0f} из {info.duration:.0f} сек.')
-        return '\n'.join(lines)
-    finally:
-        del model
-        gc.collect()
 
 
 def export_result(folder, filename, transcript, summary):

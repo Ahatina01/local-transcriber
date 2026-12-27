@@ -15,3 +15,17 @@
 !/README.md
 !/Проверка.md
 !/Запустить.cmd
+!/.github/
+!/.github/workflows/
+!/.github/workflows/windows.yml
+!/docs/
+!/docs/RELEASE.md
+!/setup_local.py
+!/speech.py
+!/speech_worker.py
+!/one_click.py
+!/build_windows.py
+!/requirements-windows.txt
+!/smoke_windows.py
+!/test_speech.py
+!/app.ico
