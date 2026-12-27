@@ -1,5 +1,4 @@
 import json
-import os
 from pathlib import Path
 import secrets
 import tempfile
@@ -7,7 +6,10 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit, parse_qs
 import core
+import speech_worker
+from speech import subtitle_text
 
+ASSETS = Path(__file__).resolve().parent
 TOKEN = secrets.token_urlsafe(32)
 STATE = {'busy': False, 'stage': 'Готово к работе', 'text': '', 'summary': '', 'files': {}, 'error': ''}
 LOCK = threading.Lock()
@@ -19,25 +21,39 @@ def update(**values):
         STATE.update(values)
 
 
-def process(path, name):
-    transcript = ''
+def process(path, name, model=None):
     files = {}
     try:
-        transcript = (Path(path).read_text(encoding='utf-8-sig') if Path(path).suffix.lower() == '.txt'
-                      else core.transcribe(path, lambda stage: update(stage=stage)))
-        # Persist before starting the LLM, so a failed summary never loses recognition.
-        files = core.export_result(core.ROOT / 'results', name, transcript, 'Конспект ещё не сформирован.')
-        update(text=transcript, files=files)
-        summary = core.summarize(transcript, lambda stage: update(stage=stage))
-        Path(files['md']).write_text('# Конспект записи\n\n' + summary + '\n\n---\n\n# Полная расшифровка\n\n' + transcript, encoding='utf-8')
-        update(summary=summary, stage='Готово — результаты сохранены')
+        if Path(path).suffix.lower() == '.txt':
+            transcript = Path(path).read_text(encoding='utf-8-sig')
+            segments = []
+        else:
+            segments = speech_worker.run(path, core.MODEL, core.ROOT,
+                                         lambda stage, fraction: update(stage=stage, progress=fraction))
+            transcript = '\n'.join(segment[2] for segment in segments)
+        summary = 'Конспект не запрошен.' if not model else 'Конспект ещё не сформирован.'
+        files = core.export_result(core.ROOT / 'results', name, transcript, summary)
+        if segments:
+            subtitles = Path(files['txt']).with_name('Субтитры.srt')
+            subtitles.write_text(subtitle_text(segments), encoding='utf-8')
+            files['srt'] = str(subtitles)
+        update(text=transcript, files=dict(files), progress=None)
+        if model:
+            core.LLM = model
+            summary = core.summarize(transcript, lambda stage: update(stage=stage))
+            markdown = Path(files['md'])
+            staging = markdown.with_suffix('.tmp')
+            staging.write_text('# Конспект записи\n\n' + summary + '\n\n---\n\n# Полная расшифровка\n\n' + transcript, encoding='utf-8')
+            staging.replace(markdown)
+        update(summary=summary, stage='Готово — результаты сохранены' if transcript.strip()
+               else 'Речь не обнаружена — сохранён пустой TXT')
     except Exception as error:
         update(error=str(error), stage='Ошибка. Расшифровка сохранена.' if files else 'Не удалось обработать запись')
     finally:
         try:
             Path(path).unlink(missing_ok=True)
         finally:
-            update(busy=False)
+            update(busy=False, progress=None)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -62,7 +78,8 @@ class Handler(BaseHTTPRequestHandler):
         expected = f'127.0.0.1:{self.server.server_address[1]}'
         host_ok = self.headers.get('Host') == expected
         origin_ok = self.headers.get('Origin') in (None, 'http://' + expected)
-        token_ok = not token or secrets.compare_digest(self.headers.get('X-Token', ''), TOKEN)
+        supplied = self.headers.get('X-Token', '')
+        token_ok = not token or (supplied.isascii() and secrets.compare_digest(supplied, TOKEN))
         if not (host_ok and origin_ok and token_ok):
             self.send(403, {'error': 'Доступ запрещён'})
             return False
@@ -73,15 +90,17 @@ class Handler(BaseHTTPRequestHandler):
         if not self.permitted(token=path != '/'):
             return
         if path == '/':
-            self.send(200, (core.ROOT / 'index.html').read_text(encoding='utf-8').replace('__TOKEN__', TOKEN), 'text/html; charset=utf-8')
+            self.send(200, (ASSETS / 'index.html').read_text(encoding='utf-8').replace('__TOKEN__', TOKEN), 'text/html; charset=utf-8')
+        elif path == '/models':
+            self.send(200, {'models': self.server.summary_models, 'selected':core.LLM})
         elif path == '/status':
             with LOCK:
                 state = dict(STATE)
             self.send(200, state)
-        elif path in ('/download/txt', '/download/md'):
+        elif path in ('/download/txt', '/download/md', '/download/srt'):
             with LOCK:
                 filename = STATE['files'].get(path.rsplit('/', 1)[1])
-            if filename:
+            if filename and Path(filename).is_file():
                 self.send(200, Path(filename).read_bytes(), 'text/plain; charset=utf-8')
             else:
                 self.send(404, {'error': 'Нет результата'})
@@ -95,6 +114,8 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path == '/shutdown':
             with LOCK:
                 busy = STATE['busy']
+                if not busy:
+                    self.server.closing = True
             if busy:
                 self.send(409, {'error': 'Сначала дождитесь завершения обработки.'})
                 return
@@ -104,7 +125,9 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path != '/upload':
             self.send(404, {})
             return
-        name = parse_qs(parsed.query).get('name', ['audio'])[0]
+        query = parse_qs(parsed.query)
+        name = query.get('name', ['audio'])[0]
+        selected = query.get('model',[None])[0]
         try:
             length = int(self.headers.get('Content-Length', '0'))
         except ValueError:
@@ -114,10 +137,13 @@ class Handler(BaseHTTPRequestHandler):
             self.send(400, {'error': 'Выберите аудио или видео до 512 МБ: OGG, MP3, WAV, MP4, MKV, MOV, AVI, WebM.'})
             return
         with LOCK:
-            if STATE['busy']:
+            if STATE['busy'] or self.server.closing:
                 self.send(409, {'error': 'Дождитесь завершения текущей записи.'})
                 return
-            STATE.update(busy=True, stage='Читаю файл…', text='', summary='', files={}, error='')
+            if selected and selected not in [model['name'] for model in self.server.summary_models]:
+                self.send(400, {'error':'Модель для конспекта недоступна. Можно сохранить только текст.'})
+                return
+            STATE.update(busy=True, stage='Читаю файл…', text='', summary='', files={}, error='', progress=None)
         filename = None
         try:
             (core.ROOT / 'temp').mkdir(exist_ok=True)
@@ -131,7 +157,7 @@ class Handler(BaseHTTPRequestHandler):
                         raise ValueError('Передача файла прервана.')
                     dest.write(chunk)
                     remaining -= len(chunk)
-            threading.Thread(target=process, args=(filename, name), daemon=True).start()
+            threading.Thread(target=process, args=(filename, name, selected), daemon=True).start()
         except Exception as error:
             if filename:
                 Path(filename).unlink(missing_ok=True)
@@ -142,8 +168,11 @@ class Handler(BaseHTTPRequestHandler):
         self.send(202, {'ok': True})
 
 
-def make_server(port=8765):
-    return ThreadingHTTPServer(('127.0.0.1', port), Handler)
+def make_server(port=8767):
+    httpd = ThreadingHTTPServer(('127.0.0.1', port), Handler)
+    httpd.summary_models = []
+    httpd.closing = False
+    return httpd
 
 
 if __name__ == '__main__':

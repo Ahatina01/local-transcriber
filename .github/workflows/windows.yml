@@ -1,0 +1,23 @@
+name: Build Windows x64
+on:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: '0.13.7'
+      - run: uv venv --python 3.12.13
+      - run: uv pip install --python .venv/Scripts/python.exe -r requirements-windows.txt
+      - run: .venv/Scripts/python.exe -m unittest discover
+      - run: .venv/Scripts/python.exe build_windows.py
+      - run: .venv/Scripts/python.exe smoke_windows.py dist/LocalTranscriber.exe --download-model
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LocalTranscriber-Windows-x64
+          path: dist/LocalTranscriber.exe

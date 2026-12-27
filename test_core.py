@@ -2,12 +2,18 @@ import tempfile
 import unittest
 from pathlib import Path
 import core
+from speech import audio_blocks
 import wave
 import json
 from unittest.mock import patch
 
 
 class CoreTests(unittest.TestCase):
+    def test_partial_number_cannot_be_accepted_as_verbatim_quote(self):
+        source = 'Бюджет проекта составляет 120 тысяч рублей'
+        raw = json.dumps({'summary':'Бюджет обсуждён.', 'points':['Бюджет проекта составляет 12'], 'tasks':[], 'unresolved':[]})
+        self.assertNotIn('составляет 12', core.render_notes(raw,source))
+
     def test_tasks_require_verbatim_evidence(self):
         result = {'summary': 'Встреча', 'points': ['Бюджет 120 тысяч.'], 'tasks': [
             {'quote': 'Анна подготовит предложение до пятницы.', 'owner': 'Анна', 'deadline': 'до пятницы'},
@@ -29,7 +35,7 @@ class CoreTests(unittest.TestCase):
             with wave.open(str(p), 'wb') as w:
                 w.setparams((1, 2, 16000, 0, 'NONE', 'not compressed'))
                 w.writeframes(b'\x00\x00' * 16000)
-            audio = core.decode_audio(p)
+            audio = next(audio_blocks(p))[1]
             self.assertEqual(len(audio), 16000)
             self.assertEqual(float(abs(audio).max()), 0)
 
@@ -38,7 +44,7 @@ class CoreTests(unittest.TestCase):
             p = Path(d) / 'broken.ogg'
             p.write_bytes(b'not audio')
             with self.assertRaisesRegex(ValueError, 'повреждён'):
-                core.decode_audio(p)
+                list(audio_blocks(p))
 
     def test_chunks_keep_all_text_including_long_word_and_tail(self):
         text = 'Привет. ' * 2000 + 'я' * 10000 + ' КОНЕЦ'

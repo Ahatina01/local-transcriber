@@ -9,16 +9,32 @@ import server
 
 
 class ServerTests(unittest.TestCase):
+    def test_unknown_model_rejected_before_stt(self):
+        with patch.object(server.core, 'local_models', return_value=[{'name':'local','size':1}]):
+            status, _ = self.request('POST','/upload?name=test.wav&model=remote',b'abc',{'X-Token':server.TOKEN})
+        self.assertEqual(status,400)
+        self.assertFalse(server.STATE['busy'])
+
+    def test_busy_upload_cannot_switch_active_model(self):
+        before=server.core.LLM
+        server.update(busy=True)
+        try:
+            status,_=self.request('POST','/upload?name=test.wav&model=other',b'abc',{'X-Token':server.TOKEN})
+            self.assertEqual(status,409)
+            self.assertEqual(server.core.LLM,before)
+        finally:
+            server.update(busy=False)
+
     def test_txt_reuses_transcript_without_recognition(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
             source = root / 'input.txt'
             source.write_text('Полный текст записи', encoding='utf-8-sig')
-            with patch.object(server.core, 'ROOT', root), patch.object(server.core, 'transcribe') as stt, patch.object(server.core, 'summarize', return_value='Общий итог'):
-                server.process(str(source), 'input.txt')
+            with patch.object(server.core, 'ROOT', root), patch.object(server.speech_worker, 'run') as stt, patch.object(server.core, 'summarize', return_value='Общий итог'):
+                server.process(str(source), 'input.txt', 'qwen3:4b-instruct')
                 stt.assert_not_called()
                 self.assertEqual(server.STATE['text'], 'Полный текст записи')
-                self.assertEqual(server.STATE['summary'], 'Общий итог')
+                self.assertEqual(server.STATE['summary'], 'Общий итог',server.STATE['error'])
                 self.assertIn('Полный текст записи', Path(server.STATE['files']['md']).read_text(encoding='utf-8'))
         server.update(text='', summary='', files={}, error='')
 
@@ -61,6 +77,7 @@ class ServerTests(unittest.TestCase):
 
     def test_disconnect_after_upload_does_not_delete_worker_input(self):
         handler = object.__new__(server.Handler)
+        handler.server = self.httpd
         handler.path = '/upload?name=test.wav'
         handler.headers = {'Content-Length': '3'}
         handler.rfile = io.BytesIO(b'abc')

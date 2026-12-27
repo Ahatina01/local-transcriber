@@ -1,18 +1,14 @@
-import json
 import os
-from pathlib import Path
-import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
-from settings import runtime_directory
-
+import settings
 
 class SettingsTests(unittest.TestCase):
-    def test_local_configuration_and_environment_override(self):
-        with tempfile.TemporaryDirectory() as d, patch.dict(os.environ, {'TRANSCRIBER_RUNTIME': ''}):
-            root = Path(d)
-            self.assertEqual(runtime_directory(root), Path.home() / '.local-transcriber' / 'runtime')
-            (root / 'settings.local.json').write_text(json.dumps({'runtime_dir': str(root / 'engine')}), encoding='utf-8')
-            self.assertEqual(runtime_directory(root), root / 'engine')
-            with patch.dict(os.environ, {'TRANSCRIBER_RUNTIME': str(root / 'override')}):
-                self.assertEqual(runtime_directory(root), root / 'override')
+    def test_explicit_model_directory(self):
+        with patch.dict(os.environ, {'TRANSCRIBER_WHISPER':str(Path.cwd()/'offline-model')}):
+            self.assertEqual(settings.whisper_directory(Path.cwd()),Path.cwd()/'offline-model')
+
+    def test_frozen_root_is_local_app_data(self):
+        with patch.object(settings.sys,'frozen',True,create=True):
+            self.assertEqual(settings.application_directory(), Path(os.environ['LOCALAPPDATA'])/'LocalTranscriber')
